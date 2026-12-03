@@ -2382,6 +2382,70 @@ function splitCueMode(label, defaultSung) {
   return { name, sung };
 }
 
+// ---- Song sketches (Song Plot) --------------------------------------------
+// A song not written yet, sketched in plain sentences so the scene can keep
+// moving. Typed inside a song card:
+//   Before: where the singer stands as it starts
+//   After: what has changed by the last note
+//   - one beat of the song per line
+// Anything written out in full between beats (a NAME and dialogue, ! action)
+// is the scene happening inside the song. The song's minutes (its card's own,
+// which start from its function) hold that much room in Print View, at a page
+// a minute. Nothing is stored but the text and the lines sidecar.
+const SKETCH_RE = { before: /^before:\s*(.*)$/i, after: /^after:\s*(.*)$/i, beat: /^-\s+(\S.*)$/ };
+function isSketchType(t) { return t === 'sk-before' || t === 'sk-after' || t === 'sk-beat'; }
+function hasSketch(toks) { return (toks || []).some((t) => isSketchType(t.type)); }
+// Measured in the structural corpus (corpus/, stage shows only, films left
+// out): median minutes, middle half (low, high), and how many songs.
+const SKETCH_FN_TIMES = {
+  opening: [4, 3, 4.5, 97], iwant: [3.5, 3, 3.617, 88], charm: [3, 2.5, 3.5, 185], love: [3, 3, 4, 128],
+  production: [3.5, 3, 4.5, 228], soliloquy: [3, 3, 4, 55], ballad: [3, 3, 3.5, 220], finale: [4, 3, 4, 85],
+  eleven: [4, 3.5, 4.5, 73], reprise: [1.5, 1.5, 2, 130], finaleultimo: [3, 2.5, 4, 103], villain: [3, 2.5, 3.5, 72],
+  comedy: [3, 2.5, 3.5, 228], anthem: [3.5, 3, 4, 32], diegetic: [2.5, 2, 3, 52], establishing: [3, 2.5, 3.5, 26],
+  drive: [3, 2, 3.5, 158], motif: [2, 1.5, 2.5, 27],
+};
+// The grey prompts in an empty sketch line: [Before, After, first beat].
+// Questions only, never claims about what a song of this kind must do.
+const SKETCH_PROMPTS = {
+  _: ['Where are they as the song starts?', 'What has changed by the last note?', 'What happens first?'],
+  opening: ['What world are we in, and whose story is it?', 'What does the audience expect now?', 'What do we see first?'],
+  iwant: ['What do they want, and what\u2019s in the way?', 'What are they ready to do about it now?', 'What sets them off?'],
+  charm: ['Who are we meeting?', 'What do we love about them now?', 'What do they do first?'],
+  love: ['Where do they stand with each other as it starts?', 'What\u2019s different between them by the last note?', 'What happens first?'],
+  ballad: ['What are they feeling that they can\u2019t say?', 'What do they understand now?', 'What starts it?'],
+  soliloquy: ['What are they wrestling with?', 'What have they decided?', 'What starts it?'],
+  villain: ['What does the antagonist want?', 'What threat is on the table now?', 'What do they do first?'],
+  comedy: ['What\u2019s the situation?', 'Where does the joke leave them?', 'What\u2019s the first laugh?'],
+  production: ['What\u2019s the occasion?', 'What has the number changed for the story?', 'What starts it?'],
+  finale: ['Where does everyone stand?', 'What carries us into the next act?', 'What happens first?'],
+  eleven: ['What has it all come down to?', 'What choice have they made?', 'What starts it?'],
+  reprise: ['What\u2019s changed since we first heard this?', 'What does the song mean now?', 'What happens first?'],
+  finaleultimo: ['What\u2019s still unresolved?', 'What has the whole story changed?', 'What happens first?'],
+};
+function skPrompts(c) { return SKETCH_PROMPTS[c && c.fn] || SKETCH_PROMPTS._; }
+function skMinutes(c) { const t = SKETCH_FN_TIMES[c && c.fn]; return (c && c.min > 0) ? c.min : t ? t[0] : 3; }
+// 3.5 → "3:30". `quarter` rounds to the nearest 15 seconds (an estimate
+// shouldn't look more exact than it is).
+function fmtMinSec(m, quarter) {
+  const step = quarter ? 15 : 1;
+  const sec = Math.max(0, Math.round((m || 0) * 60 / step) * step);
+  return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0');
+}
+// "3:30", "3.5", "3" → minutes; anything else → null.
+function parseMinutes(v) {
+  const t = String(v || '').trim();
+  let m = t.match(/^(\d+):([0-5]?\d)$/);
+  if (m) return (+m[1]) + (+m[2]) / 60 || null;
+  m = t.match(/^\d+(?:\.\d+)?$/);
+  return m ? (parseFloat(t) || null) : null;
+}
+function skTimeTip(c) {
+  const t = SKETCH_FN_TIMES[c && c.fn];
+  const fn = (typeof FN !== 'undefined' && FN[c && c.fn]) ? FN[c.fn].label : null;
+  const base = t && fn ? fn + ' songs usually run ' + fmtMinSec(t[1]) + ' to ' + fmtMinSec(t[2]) + ' (' + t[3] + ' songs in the corpus). ' : '';
+  return base + 'Click to change how long this song runs.';
+}
+
 // Classify a single raw line in context. `ctx = { inCharBlock, blockSung }`
 // carries the running block state the same way parseLyricLines' loop locals
 // did; the returned `ctx` is the state to hand to the *next* line. Split out
@@ -2403,6 +2467,14 @@ function classifyLyricLine(ln, ctx, defaultSung, grammar = LYRIC_GRAMMAR) {
     else if (/^scene[\s\d]/i.test(inner)) subtype = 'scene';
     else if (/^#\d+[\s\-]/i.test(inner)) subtype = 'song-num';
     return { tok: { type: 'section', subtype, text: inner }, ctx: { inCharBlock: false, blockSung } };
+  }
+  // Song sketch lines (see SKETCH_RE). Checked before block context so a beat
+  // right after a line of dialogue ends the speech instead of joining it.
+  if (defaultSung && grammar >= 2) {
+    let m;
+    if ((m = t.match(SKETCH_RE.before))) return { tok: { type: 'sk-before', text: m[1] }, ctx: { inCharBlock: false, blockSung } };
+    if ((m = t.match(SKETCH_RE.after))) return { tok: { type: 'sk-after', text: m[1] }, ctx: { inCharBlock: false, blockSung } };
+    if ((m = t.match(SKETCH_RE.beat))) return { tok: { type: 'sk-beat', text: m[1] }, ctx: { inCharBlock: false, blockSung } };
   }
   // Fountain dual-dialogue marker: a trailing ^ means "simultaneous with the
   // previous cue" — the two render side by side. Strip it before classifying.
@@ -2493,6 +2565,7 @@ function serializeRows(rows, isSong) {
     // verse/speech stays Lyrics/Dialogue. Emitted BEFORE the empty-row rule
     // (which would otherwise flatten it to a block-closing blank).
     if (row.stanza) { parts.push('~'); return; }
+    if (!text && isSketchType(type)) return; // an unanswered sketch prompt saves as nothing
     if (!text) { parts.push(''); blockSung = !!isSong; inBlock = false; return; }
     if (type === 'cue') {
       inBlock = true;
@@ -2512,6 +2585,9 @@ function serializeRows(rows, isSong) {
       inBlock = false;
     } else if (type === 'scenebreak') {
       parts.push('***');
+    } else if (isSketchType(type)) {
+      parts.push((type === 'sk-before' ? 'Before: ' : type === 'sk-after' ? 'After: ' : '- ') + text);
+      inBlock = false;
     } else if (type === 'action') {
       // In-block action would re-parse as dialogue/lyric (plain text inside a
       // character block) — the ! forced-action marker keeps it an action
@@ -2743,7 +2819,7 @@ function collectCharacterNames() {
 // and on blur serializes back to the seamless lyric format via onSave(value).
 // Used by both the Manuscript Edit mode and the lyric window's Rich tab.
 const RICH_EL_LABELS = { cue: 'Character', sung: 'Lyrics', dialogue: 'Dialogue', paren: 'Parenthetical', action: 'Action', section: 'Section', blank: 'Blank line' };
-const RICH_EL_CLASS  = { cue: 'lw-char', sung: 'lw-sung', dialogue: 'lw-dialogue', paren: 'lw-paren', action: 'lw-action', section: 'lw-section-row', scenebreak: 'lw-scenebreak' };
+const RICH_EL_CLASS  = { cue: 'lw-char', sung: 'lw-sung', dialogue: 'lw-dialogue', paren: 'lw-paren', action: 'lw-action', section: 'lw-section-row', scenebreak: 'lw-scenebreak', 'sk-before': 'sk-row sk-before', 'sk-after': 'sk-row sk-after', 'sk-beat': 'sk-row sk-beat' };
 const RICH_EL_CYCLE  = ['cue', 'dialogue', 'sung', 'paren', 'action', 'section'];
 // Prose Plot's element set is deliberately narrow — no cue/dialogue/lyric/paren,
 // since a novel is one flowing stream of paragraphs, not typed script lines.
@@ -2952,6 +3028,76 @@ function bodyLineEl(type, text, key) {
   return div;
 }
 
+// Song sketch chrome, shared by the Edit view's static render and the rich
+// editor. skDecorate marks each run of sketch rows (tint ends) and gives an
+// empty one its grey prompt; it returns the card's first sketch row, which
+// the caller hangs the header on. It never touches a row's text.
+const pendingSketch = new Set(); // card ids made by "/s Title", opened as a fresh sketch
+function skDecorate(host, c) {
+  const rows = [...host.children].filter((n) => n.classList && n.classList.contains('ms-el'));
+  const prompts = skPrompts(c);
+  let first = null, beats = 0;
+  rows.forEach((r, i) => {
+    const t = r.dataset.type;
+    r.classList.remove('sk-run-first', 'sk-run-last', 'sk-head-gap', 'sk-empty');
+    if (!isSketchType(t)) { delete r.dataset.ghost; return; }
+    const prev = rows[i - 1], next = rows[i + 1];
+    if (!prev || !isSketchType(prev.dataset.type)) r.classList.add('sk-run-first');
+    if (!next || !isSketchType(next.dataset.type)) r.classList.add('sk-run-last');
+    if (!first) first = r;
+    if (t === 'sk-beat') beats++;
+    if (!(r.textContent || '').trim()) {
+      r.classList.add('sk-empty');
+      r.dataset.ghost = t === 'sk-before' ? prompts[0] : t === 'sk-after' ? prompts[1] : beats === 1 ? prompts[2] : 'What happens next?';
+    } else delete r.dataset.ghost;
+  });
+  return first;
+}
+// Click-to-edit for the header's singer and running time. Enter or leaving
+// saves, Escape puts it back. `onChange` redraws whatever shows the header.
+function skInlineEdit(elm, get, set, onChange) {
+  elm.classList.add('sk-editable');
+  elm.addEventListener('mousedown', (e) => { e.stopPropagation(); e.preventDefault(); }); // the section opens its editor on mousedown; keep focus where it is until the click
+  elm.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (elm.isContentEditable) return;
+    elm.classList.remove('sk-ghost');
+    elm.textContent = get();
+    elm.contentEditable = 'true';
+    elm.focus();
+    const r = document.createRange(); r.selectNodeContents(elm);
+    const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+  });
+  elm.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    // _viaKey tells an open editor this blur is the field finishing, not the
+    // writer leaving the song (see buildRichEditor's focusout).
+    if (e.key === 'Enter') { e.preventDefault(); elm._viaKey = true; elm.blur(); }
+    else if (e.key === 'Escape') { e.preventDefault(); elm._cancel = true; elm._viaKey = true; elm.blur(); }
+  });
+  elm.addEventListener('blur', () => {
+    elm.removeAttribute('contenteditable');
+    if (!elm._cancel && !state.loading) { set(elm.textContent.replace(/\s+/g, ' ').trim()); doSave(); }
+    elm._cancel = false;
+    if (onChange) onChange();
+  });
+}
+function skHeadEl(c, onChange) {
+  const fn = FN[c.fn];
+  const who = (c.voicing || '').trim();
+  const head = el('div', { class: 'sk-head', contenteditable: 'false' });
+  head.appendChild(el('span', { class: 'sk-kind', text: 'Song sketch' }));
+  if (fn) head.appendChild(el('span', { class: 'sk-fn', text: fn.label }));
+  const whoEl = el('span', { class: 'sk-who' + (who ? '' : ' sk-ghost'), text: who || 'Who sings?', title: 'Who sings it. Click to change.' });
+  const timeEl = el('span', { class: 'sk-time', text: 'about ' + fmtMinSec(skMinutes(c), true), title: skTimeTip(c) });
+  head.append(whoEl, timeEl);
+  if (!state.readonly) {
+    skInlineEdit(whoEl, () => c.voicing || '', (v) => { c.voicing = v; }, onChange);
+    skInlineEdit(timeEl, () => fmtMinSec(skMinutes(c)), (v) => { const m = parseMinutes(v); if (m) c.min = Math.round(m * 60) / 60; }, onChange);
+  }
+  return head;
+}
+
 // One text-message thread in the Edit view (Prose Plot). Shows the transcript
 // as typed, or bubbles once the writer flips it from the switch that appears
 // in the right margin on hover. The choice is saved per thread but only
@@ -3004,8 +3150,16 @@ function helpSections(isProse, where) {
       [code('[Am]'), 'A chord, before the word it lands on'],
       [code('*italic*'), 'Italic. ' + code('**bold**') + ' for bold'],
     ] });
+    out.push({ head: 'Song sketch, inside a song', rows: [
+      [code('- A beat'), 'One moment of the song, in plain words'],
+      [code('Before: …'), 'Where the singer starts'],
+      [code('After: …'), 'What has changed by the end'],
+      ...(ms ? [[code('/s'), 'Sketch the rest of this song from here']] : []),
+      [code('NAME'), 'Between beats: the scene inside the song, spoken'],
+    ] });
     if (ms) out.push({ head: 'New card, typed on its own line', rows: [
       [code('~Title'), 'A song'],
+      [code('/s Title'), 'A song, opened as a sketch'],
       [code('.Title'), 'A scene'],
       [code('=Title'), 'A beat'],
       [code('//note'), 'This card’s note'],
@@ -3103,7 +3257,7 @@ function msgThreadBox(c, n, rerender) {
 // `detachBar`: don't mount the style ribbon inside the editor — the caller mounts
 // it elsewhere (the manuscript hoists it into one persistent bar). `onClose`: run
 // once when the editor commits (so the caller can release that shared bar).
-function buildRichEditor({ text, lines, isSong, onSave, autofocus, detachBar, onClose, onSpawnCard, onNote }) {
+function buildRichEditor({ text, lines, isSong, card, startSketch, onSave, autofocus, detachBar, onClose, onSpawnCard, onNote }) {
   // Typing model: content decides, live. Enter creates a PREDICTED row — styled
   // at the likely next element's indent but not committed to it; what the
   // writer types re-classifies it as the text identifies itself (liveInferRow),
@@ -3118,13 +3272,19 @@ function buildRichEditor({ text, lines, isSong, onSave, autofocus, detachBar, on
   // after dialogue) rather than the Final Draft ReturnKey hop (dialogue →
   // Character) minimizes restyles, because runs of the same element dominate;
   // a caps name flips the row to Character the moment it reads as one.
+  // A song with sketch lines in it: there, a name's lines are the scene
+  // happening inside the song (spoken), and the line after the scene goes
+  // back to the next beat.
+  const skActive = () => !!(isSong && !isProse && lineEd.querySelector('.ms-el[data-type^="sk-"]'));
   const predictNext = (row) => {
     const type = row.dataset.type;
+    const sk = skActive();
     // In a song everything outside a direction is sung, so the next verse,
     // the line after a stage direction, and the line after a break are lyrics.
     if (!(row.textContent || '').trim()) return isSong ? 'sung' : 'action'; // Enter on an emptied row: the block just closed
-    if (type === 'cue') return row.dataset.mode ? (row.dataset.mode === 'sung' ? 'sung' : 'dialogue') : (isSong ? 'sung' : 'dialogue'); // a (sings)/(spoken) tag steers the block
-    if (type === 'paren') return isSong ? 'sung' : 'dialogue';
+    if (type === 'cue') return row.dataset.mode ? (row.dataset.mode === 'sung' ? 'sung' : 'dialogue') : (isSong && !sk ? 'sung' : 'dialogue'); // a (sings)/(spoken) tag steers the block
+    if (type === 'paren') return isSong && !sk ? 'sung' : 'dialogue';
+    if (sk && (type === 'dialogue' || type === 'action')) return 'sk-beat';
     if (type === 'section') return isSong ? 'cue' : 'action';
     if (type === 'scenebreak' || type === 'blank' || type === 'action') return isSong ? 'sung' : 'action';
     if (type === 'dialogue' && !isSong) return 'action'; // a scene's speech ends at Return (Shift+Return continues it); the Enter handler closes the block
@@ -3190,14 +3350,14 @@ function buildRichEditor({ text, lines, isSong, onSave, autofocus, detachBar, on
       // identity. Every other empty row closes the block like a Fountain blank.
       if (!(p.textContent || '').trim()) { if (p.dataset.stanza !== '1') inCharBlock = false; continue; }
       const type = p.dataset.type;
-      if (type === 'cue') { inCharBlock = true; blockSung = p.dataset.mode ? p.dataset.mode === 'sung' : !!isSong; }
+      if (type === 'cue') { inCharBlock = true; blockSung = p.dataset.mode ? p.dataset.mode === 'sung' : (!!isSong && !skActive()); }
       // A lyric with no name above it opens a sung block, as it does in the
       // parser (classifyLyricLine's song fallback and ~text).
       else if (type === 'sung') { if (inCharBlock) blockSung = true; else if (isSong) { inCharBlock = true; blockSung = true; } }
       else if (type === 'dialogue') { if (inCharBlock) blockSung = false; }
       // Action closes the block: it's written out with ! wherever it could
       // otherwise read as a lyric or dialogue, and the parser closes on !.
-      else if (type === 'blank' || type === 'scenebreak' || type === 'section' || type === 'action') { inCharBlock = false; }
+      else if (type === 'blank' || type === 'scenebreak' || type === 'section' || type === 'action' || isSketchType(type)) { inCharBlock = false; }
       // paren never changes the block state.
     }
     return { inCharBlock, blockSung };
@@ -3208,7 +3368,7 @@ function buildRichEditor({ text, lines, isSong, onSave, autofocus, detachBar, on
   const inferRow = (row) => {
     if (!row || row.dataset.man === '1' || row.dataset.dirty !== '1') return;
     const type = row.dataset.type;
-    if (type === 'blank' || type === 'scenebreak') { delete row.dataset.dirty; return; } // nothing to reclassify from
+    if (type === 'blank' || type === 'scenebreak' || isSketchType(type)) { delete row.dataset.dirty; return; } // nothing to reclassify from; a sketch line stays one
     // emphFromNode (not textContent) so bold/italic/underline survive a retype —
     // it round-trips back through emphToHtml exactly like the rest of the editor.
     const rowMarkup = emphFromNode(row);
@@ -3278,7 +3438,7 @@ function buildRichEditor({ text, lines, isSong, onSave, autofocus, detachBar, on
     setLineType(row, newType);
     if (newType === 'section' && tok.subtype) row.dataset.subtype = tok.subtype; else delete row.dataset.subtype;
     if (newType === 'cue' && tok.dual) row.dataset.dual = '1'; else if (newType !== 'cue') delete row.dataset.dual;
-    if (newType === 'cue' || newType === 'sung' || newType === 'action' || newType === 'paren' || newType === 'section' || newType === 'scenebreak') {
+    if (newType === 'cue' || newType === 'sung' || newType === 'action' || newType === 'paren' || newType === 'section' || newType === 'scenebreak' || isSketchType(newType)) {
       row.innerHTML = emphToHtml(display);
       if (focused) placeCaretAtOffset(row, Math.min(caretOff, (row.textContent || '').length));
     }
@@ -3298,6 +3458,18 @@ function buildRichEditor({ text, lines, isSong, onSave, autofocus, detachBar, on
   const liveInferRow = (row) => {
     if (isProse || !row || row.dataset.man === '1') return;
     const type = row.dataset.type;
+    // On a fresh beat line, a NAME in capitals starts written-out dialogue;
+    // if the name gains lowercase after all, it was a beat.
+    if (type === 'sk-beat' && row.dataset.fresh === '1') {
+      const bt = (row.textContent || '').trim();
+      if ((bt.match(/[A-Za-z]/g) || []).length >= 2 && looksLikeCue(bt)) { setLineType(row, 'cue'); row.dataset.fromBeat = '1'; if (getFocusedLine(lineEd) === row) styleSel.value = 'cue'; }
+      return;
+    }
+    if (type === 'cue' && row.dataset.fromBeat === '1' && /[a-z]/.test(row.textContent || '')) {
+      setLineType(row, 'sk-beat'); delete row.dataset.fromBeat;
+      if (getFocusedLine(lineEd) === row) styleSel.value = 'sk-beat';
+      return;
+    }
     if (!LIVE_TYPES.includes(type) && type !== 'blank') return; // paren/section/scenebreak rows: commit-only
     const t = emphFromNode(row).trim();
     // A neutral-born row (data-neutral — stamped on Enter-made and seed rows)
@@ -3340,7 +3512,7 @@ function buildRichEditor({ text, lines, isSong, onSave, autofocus, detachBar, on
   };
   // Read the DOM rows back as identified lines — text re-wrapped so each row's
   // text matches parseLyricLines output (so the blob round-trips exactly).
-  const rowsFrom = (lineEd) => [...lineEd.querySelectorAll('.ms-el')].map((div) => {
+  const rowsFrom = (lineEd) => [...lineEd.querySelectorAll('.ms-el')].filter((div) => !(isSketchType(div.dataset.type) && !(div.textContent || '').trim())).map((div) => {
     let txt = emphFromNode(div).trim(); // serialize b/i/u back to Fountain markup
     // An emptied row keeps the style Enter predicted for it (a lyric, in a
     // song), but it's a blank line: serializeRows writes it as one and the
@@ -3500,6 +3672,21 @@ function buildRichEditor({ text, lines, isSong, onSave, autofocus, detachBar, on
     if (!m) return;
     node.replaceData(offset - m[1].length - 1, 1, '\u00A0');
     sel.collapse(node, offset);
+  };
+  // In a song, "- " typed at the start of a line makes it a sketch beat (the
+  // dash goes; the dot shows it). The same as typing the beat by hand.
+  const trySketchBeat = () => {
+    if (!isSong || isProse) return;
+    const row = getFocusedLine(lineEd);
+    if (!row || isSketchType(row.dataset.type) && row.dataset.type !== 'sk-beat' || row.dataset.type === 'cue' || row.dataset.man === '1') return;
+    const t = row.textContent || '';
+    const off = caretOffsetIn(row);
+    if (!/^-[ \u00a0]/.test(t) || off < 2) return; // the browser types that space as a no-break space
+    setLineType(row, 'sk-beat'); // (already a beat: the dash just goes)
+    row.textContent = t.slice(2);
+    row.dataset.fresh = '1';
+    placeCaretAtOffset(row, off - 2);
+    styleSel.value = 'sk-beat';
   };
   // Bookmark the caret by line-id + offset so it survives a normalize pass.
   const caretBookmark = () => { const line = getFocusedLine(lineEd); return line ? { id: line.dataset.id, off: caretOffsetIn(line) } : null; };
@@ -3759,6 +3946,7 @@ function buildRichEditor({ text, lines, isSong, onSave, autofocus, detachBar, on
     const n = val === 'blank' ? 7 : elCycle.indexOf(val) + 1;
     styleSel.appendChild(el('option', { value: val, text: n ? label + '  (' + modKey + n + ')' : label }));
   });
+  if (isSong && !isProse) [['sk-beat', 'Sketch beat'], ['sk-before', 'Sketch: Before'], ['sk-after', 'Sketch: After']].forEach(([v, t]) => styleSel.appendChild(el('option', { value: v, text: t })));
   // A button that runs an arbitrary action (undo/redo/highlight) while keeping the
   // editor's focus + selection (mousedown preventDefault, like the emphasis buttons).
   const actBtn = (html, title, fn) => {
@@ -3869,7 +4057,9 @@ function buildRichEditor({ text, lines, isSong, onSave, autofocus, detachBar, on
   // for a song, Action otherwise (Prose has only Action). NOT Character/cue:
   // a fresh card should open reading like plain text, and typing an all-caps
   // name still live-infers it up to a cue when it actually is one.
-  if (!seed.some((t) => t.type !== 'blank')) { const first = mkLine(isSong ? 'sung' : 'action', ''); if (!isProse) first.dataset.neutral = '1'; lineEd.appendChild(first); }
+  if (isSong && !isProse && startSketch && !seed.some((t) => t.type !== 'blank')) {
+    ['sk-before', 'sk-after', 'sk-beat'].forEach((ty) => lineEd.appendChild(mkLine(ty, '')));
+  } else if (!seed.some((t) => t.type !== 'blank')) { const first = mkLine(isSong ? 'sung' : 'action', ''); if (!isProse) first.dataset.neutral = '1'; lineEd.appendChild(first); }
   else seed.forEach((l) => {
     // Prose has no parenthetical element: a line in parens (a text-message
     // status like "(Read 11:52 pm)") is Body text that keeps its parens.
@@ -3882,6 +4072,16 @@ function buildRichEditor({ text, lines, isSong, onSave, autofocus, detachBar, on
     if (!isProse && !(l.text || '').trim()) r.dataset.neutral = '1';
     lineEd.appendChild(r);
   });
+  // Reopening a sketch: an unanswered Before or After comes back as a prompt.
+  if (isSong && !isProse) {
+    const firstSk = lineEd.querySelector('.ms-el[data-type^="sk-"]');
+    if (firstSk) {
+      let bef = lineEd.querySelector('.ms-el[data-type="sk-before"]');
+      const aft = lineEd.querySelector('.ms-el[data-type="sk-after"]');
+      if (!bef) { bef = mkLine('sk-before', ''); (aft || firstSk).before(bef); }
+      if (!aft) bef.after(mkLine('sk-after', ''));
+    }
+  }
 
   // ---- FD-style character-name autocomplete (cue lines only) ----
   const acBox = el('div', { class: 'rich-ac', style: 'display:none' });
@@ -3959,7 +4159,7 @@ function buildRichEditor({ text, lines, isSong, onSave, autofocus, detachBar, on
   lineEd.addEventListener('keyup', syncPicker);
   lineEd.addEventListener('click', syncPicker);
   lineEd.addEventListener('input', () => {
-    tryAutoConvertChord(); trySmartTypography(); tryGlueDash();
+    tryAutoConvertChord(); trySmartTypography(); tryGlueDash(); trySketchBeat();
     if (needsNormalize()) normalize(true);
     const cl = getFocusedLine(lineEd);
     if (cl) { cl.dataset.dirty = '1'; liveInferRow(cl); } // dirty: eligible for commit inference; live: restyle as the text identifies itself
@@ -4108,9 +4308,26 @@ function buildRichEditor({ text, lines, isSong, onSave, autofocus, detachBar, on
       //       (?![.~=]); "~" is a no-op in prose (no songs).
       if (onSpawnCard && !e.shiftKey) {
         const raw = (line.textContent || '').trim();
-        const slash = raw.match(/^\/(song|beat|scene|chapter)(?:\s+(.*))?$/i);
+        const slash = raw.match(/^\/(song|beat|scene|chapter|sketch|s)(?:\s+(.*))?$/i);
         let spawn = null;
-        if (slash) {
+        if (slash && !isProse && /^s(ketch)?$/i.test(slash[1])) {
+          const title = (slash[2] || '').trim();
+          // "/s" alone inside a song sketches the rest of it right here; with
+          // a title (or outside a song) it makes a new song that opens as a sketch.
+          if (!title && isSong) {
+            e.preventDefault();
+            const hasTurn = lineEd.querySelector('.ms-el[data-type="sk-before"], .ms-el[data-type="sk-after"]');
+            const fresh = hasTurn ? [mkLine('sk-beat', '')] : [mkLine('sk-before', ''), mkLine('sk-after', ''), mkLine('sk-beat', '')];
+            fresh.forEach((r) => { r.dataset.fresh = '1'; });
+            if (line === lastActiveLine) lastActiveLine = null;
+            line.replaceWith(...fresh);
+            placeCursorAt(fresh[0], false);
+            syncPicker();
+            pushHistory();
+            return;
+          }
+          spawn = { type: 'song', title, sketch: true };
+        } else if (slash) {
           const kind = slash[1].toLowerCase();
           spawn = { type: kind === 'chapter' ? 'scene' : kind, title: (slash[2] || '').trim() };
         } else {
@@ -4126,7 +4343,7 @@ function buildRichEditor({ text, lines, isSong, onSave, autofocus, detachBar, on
           if (line === lastActiveLine) lastActiveLine = null;
           line.remove();
           commit(); // save this card as it stands (minus the trigger line)
-          onSpawnCard(spawn.type, spawn.title);
+          onSpawnCard(spawn.type, spawn.title, spawn.sketch ? { sketch: true } : undefined);
           return;
         }
       }
@@ -4158,8 +4375,37 @@ function buildRichEditor({ text, lines, isSong, onSave, autofocus, detachBar, on
       const cur = getFocusedLine(lineEd) || line;
       inferRow(cur); // classify the line being committed before computing what follows it
       const curType = cur.dataset.type;
+      delete cur.dataset.fromBeat; // leaving the line: a name typed on a beat line is a name now
       const off = caretOffsetIn(cur);
       const whole = cur.textContent || '';
+      // A sketch line walks you through the song: Before, then After, then a
+      // beat per Return. Return on an empty beat leaves the beats (an open
+      // line, where a NAME starts dialogue and ! a stage direction).
+      if (!e.shiftKey && isSketchType(curType) && !whole.slice(off).trim()) {
+        const next = cur.nextElementSibling;
+        // Before and After move on to the line already there; a beat adds a
+        // new one unless an empty beat is waiting right below.
+        const goOrMake = (type) => {
+          let to = next;
+          const reuse = next && next.dataset.type === type && (type !== 'sk-beat' || !(next.textContent || '').trim());
+          if (!reuse) { to = mkLine(type, ''); to.dataset.fresh = '1'; cur.after(to); }
+          placeCursorAt(to, true);
+          styleSel.value = type;
+          syncPicker();
+          pushHistory();
+        };
+        if (curType === 'sk-before') return goOrMake('sk-after');
+        if (curType === 'sk-after') return goOrMake('sk-beat');
+        if ((cur.textContent || '').trim()) return goOrMake('sk-beat');
+        setLineType(cur, 'sung');
+        cur.innerHTML = '';
+        cur.dataset.fresh = '1'; cur.dataset.neutral = '1'; cur.dataset.dirty = '1';
+        placeCursorAt(cur, false);
+        styleSel.value = 'general';
+        syncPicker();
+        pushHistory();
+        return;
+      }
       cur.textContent = whole.slice(0, off);
       const carried = whole.slice(off);
       // Shift+Enter at the end of a line = an in-block GAP (stanza / speech
@@ -4204,7 +4450,7 @@ function buildRichEditor({ text, lines, isSong, onSave, autofocus, detachBar, on
       }
       const newLine = mkLine(newType, carried);
       newLine.dataset.dirty = '1'; // carries user text into a new row this session
-      if (!carried.trim()) { newLine.dataset.fresh = '1'; if (!isProse) newLine.dataset.neutral = '1'; } // born empty — full inference freedom, caps → Character; renders flush-left until the text identifies (musical only; prose Body is already flush-left)
+      if (!carried.trim()) { newLine.dataset.fresh = '1'; if (!isProse && !isSketchType(newType)) newLine.dataset.neutral = '1'; } // born empty — full inference freedom, caps → Character; renders flush-left until the text identifies (musical only; prose Body is already flush-left)
       anchor.after(newLine);
       placeCursorAt(newLine, false);
       styleSel.value = newType;
@@ -4286,6 +4532,7 @@ function buildRichEditor({ text, lines, isSong, onSave, autofocus, detachBar, on
     // The note toolbar/popup also live outside richWrap (document.body, so they
     // can be positioned in fixed viewport coordinates) — same treatment.
     if (richWrap.contains(e.relatedTarget) || styleBar.contains(e.relatedTarget) || noteToolbar.contains(e.relatedTarget) || notePopup.contains(e.relatedTarget)) return;
+    if (e.target && e.target._viaKey) return; // a sketch header field finishing with Enter/Escape: the caret goes back into the song
     commit();
   });
   if (!detachBar) richWrap.appendChild(styleBar);
@@ -4294,6 +4541,39 @@ function buildRichEditor({ text, lines, isSong, onSave, autofocus, detachBar, on
   richWrap._styleBar = styleBar; // for callers that mount the bar themselves
   richWrap._syncBar = syncPicker; // refresh the bar to the focused line on demand
   richWrap._lineEd = lineEd; // host element, so callers can re-anchor scroll to it
+  // Song sketch header: drawn over the gap left above the first sketch line,
+  // outside the editable text, so it can never be typed into or saved.
+  let skFloat = null, skRaf = 0;
+  const skSync = () => {
+    skRaf = 0;
+    const first = skDecorate(lineEd, card || {});
+    if (!first) { if (skFloat) { skFloat.remove(); skFloat = null; } return; }
+    first.classList.add('sk-head-gap');
+    if (!skFloat) {
+      skFloat = skHeadEl(card || {}, () => {
+        const viaKey = skFloat && skFloat.querySelector('.sk-editable') && [...skFloat.querySelectorAll('.sk-editable')].some((n) => n._viaKey);
+        if (skFloat) { skFloat.remove(); skFloat = null; }
+        skSync();
+        // Back to the song: the first unanswered prompt, else the last line.
+        if (viaKey) { const to = lineEd.querySelector('.ms-el.sk-empty') || lineEd.lastElementChild; if (to) placeCursorAt(to, true); }
+      });
+      skFloat.classList.add('sk-float');
+      richWrap.appendChild(skFloat);
+    }
+    // Layout offsets, not client rects: the Manuscript zooms with CSS zoom,
+    // and rects come back scaled while styles are set in unscaled px.
+    let top = 0, left = 0;
+    for (let n = first; n && n !== richWrap; n = n.offsetParent) { top += n.offsetTop; left += n.offsetLeft; }
+    skFloat.style.top = top + 'px';
+    skFloat.style.left = left + 'px';
+    skFloat.style.width = Math.max(0, first.offsetWidth - 41) + 'px'; // less the header's own side padding + rule
+  };
+  const skSchedule = () => { if (!skRaf) skRaf = requestAnimationFrame(skSync); };
+  if (isSong && !isProse && typeof MutationObserver !== 'undefined') {
+    new MutationObserver(skSchedule).observe(lineEd, { childList: true, subtree: true, characterData: true });
+    if (typeof ResizeObserver !== 'undefined') new ResizeObserver(skSchedule).observe(lineEd);
+    skSchedule();
+  }
   richWrap._focusFirst = () => {
     const first = lineEd.querySelector('.ms-el');
     if (first) { placeCursorAt(first, false); styleSel.value = first.dataset.neutral === '1' ? 'general' : (first.dataset.type || 'cue'); }
@@ -4362,7 +4642,7 @@ function buildContentTokens(sceneId) {
       songNum++;
       toks.push({ type: 'song-num', num: songNum, title: c.title || 'Untitled', key: 'sg:' + c.id });
       toks.push({ type: 'blank' });
-      if (c.lyrics && c.lyrics.trim()) cardBodyTokens(c).forEach(pushLyric);
+      if (c.lyrics && c.lyrics.trim()) { const body = cardBodyTokens(c); (hasSketch(body) ? sketchPageTokens(body, c) : body).forEach(pushLyric); }
       else toks.push({ type: 'action', text: (state.readonly && state.showKey) ? '(lyrics not reproduced)' : '(no lyrics yet)' });
       toks.push({ type: 'blank' });
     }
@@ -4414,6 +4694,84 @@ function buildContentTokens(sceneId) {
   return toks;
 }
 
+// A song sketch on the page: each run of sketch lines becomes a dashed box
+// (From/To on the first, the beats, then empty lines holding room, then a
+// label), with anything written out between runs printed as script. The
+// whole song, boxes and written lines together, fills its minutes at a page a
+// minute; the held room is shared between the boxes by how many beats each has.
+function sketchPageTokens(body, c) {
+  const before = body.find((t) => t.type === 'sk-before' && (t.text || '').trim());
+  const after = body.find((t) => t.type === 'sk-after' && (t.text || '').trim());
+  const out = [], segs = [];
+  let seg = null;
+  body.forEach((t) => {
+    if (isSketchType(t.type)) {
+      if (!seg) { seg = { beats: [] }; segs.push(seg); out.push({ seg }); }
+      if (t.type === 'sk-beat') seg.beats.push(t);
+      return;
+    }
+    if (t.type === 'blank' && seg) return; // spacing inside a box is the box's own
+    seg = null;
+    out.push(t);
+  });
+  const fn = FN[c.fn];
+  const minutes = skMinutes(c);
+  const weights = segs.map((g) => Math.max(1, g.beats.length));
+  const wsum = weights.reduce((a, b) => a + b, 0) || 1;
+  const segToks = (g, i, holds) => {
+    const ts = [];
+    if (i === 0 && (before || after)) ts.push({ type: 'sk', part: 'turn', text: [before && 'From: ' + before.text, after && 'To: ' + after.text].filter(Boolean).join('  ') });
+    g.beats.forEach((b) => ts.push({ type: 'sk', part: 'beat', text: b.text, key: b.key, lastRev: b.lastRev }));
+    for (let h = 0; h < holds; h++) ts.push({ type: 'sk', part: 'hold' });
+    const left = i === 0 ? ['Song sketch', fn && fn.label, (c.voicing || '').trim()].filter(Boolean).join(' \u00b7 ') : 'Song sketch, continued';
+    const right = 'about ' + fmtMinSec(segs.length > 1 ? minutes * weights[i] / wsum : minutes, true) + (segs.length > 1 ? ' of song' : '');
+    ts.push({ type: 'sk', part: 'foot', left, right });
+    ts[0].top = true; ts[ts.length - 1].bot = true;
+    return ts;
+  };
+  const expand = (holdsFor) => out.flatMap((t) => t.seg ? segToks(t.seg, segs.indexOf(t.seg), holdsFor(segs.indexOf(t.seg))) : [t]);
+  // Measure the song as written (no held lines yet) on a sheet-sized rig, the
+  // same way the paginator measures, then fill the rest of its minutes.
+  let holds = segs.map(() => 0);
+  const m = skMeasure(expand(() => 0));
+  if (m) {
+    const lines = Math.max(0, Math.floor((minutes * m.budget - m.used) / m.line));
+    const raw = weights.map((w) => lines * w / wsum);
+    holds = raw.map(Math.floor);
+    let left = lines - holds.reduce((a, b) => a + b, 0);
+    raw.map((r, i) => [r - Math.floor(r), i]).sort((a, b) => b[0] - a[0]).forEach(([, i]) => { if (left > 0) { holds[i]++; left--; } });
+  }
+  return expand((i) => holds[i]);
+}
+// Height of `toks` on a page-sized rig, the page's usable height and one
+// held line's height (px). Null where there's no DOM to measure with.
+function skMeasure(toks) {
+  if (typeof document === 'undefined' || !document.body || typeof renderSheetHeader !== 'function') return null;
+  try { return skMeasureOn(toks); } catch (_) { return null; } // a stub DOM (tests) can't lay anything out
+}
+function skMeasureOn(toks) {
+  const rig = el('div', { class: 'ms-sheet' });
+  rig.style.cssText = 'position:absolute; left:-99999px; top:0; visibility:hidden; height:11in; min-height:0;';
+  const hdr = renderSheetHeader(1, 1);
+  rig.appendChild(hdr);
+  const probe = el('div', { class: 'ms-sheet-content' });
+  probe.style.cssText = 'flex:0 0 auto;';
+  rig.appendChild(probe);
+  document.body.appendChild(rig);
+  const budget = rig.clientHeight - hdr.offsetHeight;
+  toks.forEach((t) => renderPageToken(t, probe));
+  const used = probe.offsetHeight;
+  probe.innerHTML = '';
+  renderPageToken({ type: 'sk', part: 'hold' }, probe);
+  renderPageToken({ type: 'sk', part: 'hold' }, probe);
+  const two = probe.offsetHeight;
+  probe.innerHTML = '';
+  renderPageToken({ type: 'sk', part: 'hold' }, probe);
+  const line = (two - probe.offsetHeight) || 16;
+  rig.remove();
+  return budget > 0 && Number.isFinite(used) && line > 0 ? { budget, used, line } : null;
+}
+
 // ---- Pagination engine (§13a) -------------------------------------------
 // The engine consumes an ordered list of BLOCKS — atomic units of layout — and
 // places them on print pages by measuring real rendered height against an
@@ -4458,7 +4816,7 @@ function buildBlocks(toksRaw) {
       let j = i + 1;
       while (j < toks.length) {
         const nxt = toks[j];
-        const isMajor = ['act-header', 'song-num', 'scene-header', 'ms-divider', 'ms-title', 'action', 'note', 'section'].includes(nxt.type);
+        const isMajor = ['act-header', 'song-num', 'scene-header', 'ms-divider', 'ms-title', 'action', 'note', 'section', 'sk'].includes(nxt.type);
         const isNewCue = nxt.type === 'cue' && tokens.some((t) => !['cue', 'blank'].includes(t.type));
         if (isMajor || isNewCue) break;
         tokens.push(nxt);
@@ -4701,6 +5059,12 @@ function renderPageToken(tok, container) {
   } else if (tok.type === 'action')   { container.appendChild(el('div', { class: 'lw-action', html: emphToHtml(tok.text) }));
   } else if (tok.type === 'scenebreak') { container.appendChild(el('div', { class: 'lw-scenebreak', text: '⁂' })); // ⁂ divider, centered — text itself isn't meaningful
   } else if (tok.type === 'note')     { container.appendChild(el('div', { class: 'lw-note-ms', html: emphToHtml(tok.text) }));
+  } else if (tok.type === 'sk') {
+    // A song sketch's held room (see sketchPageTokens): one box, drawn a line
+    // at a time so the paginator can break it across pages.
+    const cls = 'lw-sk sk-' + tok.part + (tok.top ? ' sk-top' : '') + (tok.bot ? ' sk-bot' : '');
+    if (tok.part === 'foot') container.appendChild(el('div', { class: cls }, [el('span', { text: tok.left }), el('span', { text: tok.right })]));
+    else container.appendChild(el('div', { class: cls, html: tok.part === 'hold' ? '&nbsp;' : emphToHtml(tok.text) }));
   } else if (tok.type === 'msg' || tok.type === 'msg-status') {
     // Submission manuscripts set texts as a plain labelled block: SENDER: text,
     // an unsent draft named as one (a strikethrough would read as an edit),
@@ -7888,6 +8252,12 @@ function emitCardBodyFountain(c, lines) {
     if (tok.type === 'blank') { lines.push(''); lastWasBlank = true; return; }
     if (tok.type === 'scenebreak') { lines.push('> * * * <'); lastWasBlank = false; return; }
     if (tok.type === 'section') { lines.push('= ' + stripToFountainText(tok.text)); lastWasBlank = false; return; }
+    if (isSketchType(tok.type)) {
+      // A song sketch isn't script yet: Fountain notes keep it out of the printed text.
+      lines.push('[[' + (tok.type === 'sk-before' ? 'Before: ' : tok.type === 'sk-after' ? 'After: ' : '- ') + stripToFountainText(tok.text) + ']]');
+      lastWasBlank = false;
+      return;
+    }
     if (tok.type === 'cue') {
       if (!lastWasBlank) lines.push(''); // Fountain requires a blank line before a character cue
       lines.push(stripToFountainText(tok.text).toUpperCase() + (tok.dual ? ' ^' : ''));
@@ -8349,6 +8719,29 @@ function pdfTranscribeSheet(pdf, sheet, fonts, fontId) {
   const page = pdf.addPage(sr.width * PDF_PX_TO_PT, pageHpx * PDF_PX_TO_PT);
   const xPt = (cssLeft) => (cssLeft - sr.left) * PDF_PX_TO_PT;
   const yPt = (topFromSheet) => (pageHpx - topFromSheet) * PDF_PX_TO_PT;
+
+  // Song sketch boxes: one dashed, tinted box per run of .lw-sk lines on this
+  // page (a box broken by the page end closes here and reopens on the next).
+  let skRun = null;
+  const skFlush = () => {
+    if (!skRun) return;
+    const cs = getComputedStyle(skRun.el);
+    page.roundRect(xPt(skRun.l), yPt(skRun.b - sr.top), (skRun.r - skRun.l) * PDF_PX_TO_PT, (skRun.b - skRun.t) * PDF_PX_TO_PT,
+      (parseFloat(cs.borderBottomLeftRadius) || parseFloat(cs.borderTopLeftRadius) || 4) * PDF_PX_TO_PT, {
+        fill: pdfParseColor(cs.backgroundColor), stroke: pdfParseColor(cs.borderLeftColor),
+        lineWidth: (parseFloat(cs.borderLeftWidth) || 1) * PDF_PX_TO_PT, dash: cs.borderLeftStyle === 'dashed',
+      });
+    skRun = null;
+  };
+  sheet.querySelectorAll('.lw-sk').forEach((n) => {
+    const r = n.getBoundingClientRect();
+    const prev = n.previousElementSibling;
+    if (skRun && (n.classList.contains('sk-top') || !prev || !prev.classList.contains('lw-sk'))) skFlush();
+    if (!skRun) skRun = { el: n, l: r.left, r: r.right, t: r.top, b: r.bottom };
+    else { skRun.b = r.bottom; skRun.l = Math.min(skRun.l, r.left); skRun.r = Math.max(skRun.r, r.right); }
+    if (n.classList.contains('sk-bot')) skFlush();
+  });
+  skFlush();
 
   const walker = document.createTreeWalker(sheet, NodeFilter.SHOW_TEXT, {
     acceptNode(n) {
@@ -9629,13 +10022,17 @@ function buildManuscriptPage(sceneId) {
       const sceneWord = state.format === 'prose' ? 'chapter heading' : 'scene heading';
       const phText = state.readonly
         ? (c.type === 'scene' ? '(' + sceneWord + ')' : c.type === 'beat' ? '' : '(lyrics not reproduced)')
-        : (c.type === 'scene' ? '(' + sceneWord + ' — click to write)' : c.type === 'beat' ? '(new beat — click to write)' : '(no lyrics yet — click to write)');
+        : (c.type === 'scene' ? '(' + sceneWord + ' — click to write)' : c.type === 'beat' ? '(new beat — click to write)' : '(no lyrics yet — click to write, or type /s to sketch it)');
       inner.appendChild(el('div', { class: 'ms-card-placeholder', text: phText }));
     } else {
       // Render with the same .ms-el markup the editor uses, so clicking in swaps
       // to an identical box layout — no reflow.
-      if (state.format !== 'prose') cardBodyTokens(c).forEach((tok) => inner.appendChild(bodyLineEl(tok.type, tok.text, tok.key)));
-      else {
+      if (state.format !== 'prose') {
+        cardBodyTokens(c).forEach((tok) => inner.appendChild(bodyLineEl(tok.type, tok.text, tok.key)));
+        // A song sketch gets its header above the first sketch line.
+        const skFirst = c.type === 'song' ? skDecorate(inner, c) : null;
+        if (skFirst) inner.insertBefore(skHeadEl(c, () => { renderCardSection(sec, c); render(); }), skFirst);
+      } else {
         // Text-message threads gather into one box with a hover switch; the
         // rest of the chapter renders exactly as before.
         let box = null;
@@ -9677,6 +10074,8 @@ function buildManuscriptPage(sceneId) {
       text: c[cardField(c)] || '',
       lines: c.lines,
       isSong: c.type === 'song',
+      card: c,
+      startSketch: pendingSketch.delete(c.id), // made by "/s Title": open on the prompts
       autofocus: !ev, // a click positions the caret at its point instead
       detachBar: true, // the ribbon lives in the one persistent bar, not in the card
       onSave: (val, lines) => {
@@ -9689,9 +10088,9 @@ function buildManuscriptPage(sceneId) {
       onClose: () => { if (setActiveFormatBar) setActiveFormatBar(null); }, // release the shared bar
       // "/song Title" + Enter in the editor: a new card lands right after this
       // one (same act), the doc rebuilds, and the caret drops into it.
-      onSpawnCard: (type, title) => {
+      onSpawnCard: (type, title, opts) => {
         const at = state.cards.indexOf(c);
-        spawnCardAt(type, at < 0 ? state.cards.length - 1 : at, 'after', title);
+        spawnCardAt(type, at < 0 ? state.cards.length - 1 : at, 'after', title, opts);
       },
       // "//text" + Enter sets THIS card's planning note (beat Beatline / song
       // "why does this sing") and removes the line. Only wired where the card
@@ -9729,11 +10128,12 @@ function buildManuscriptPage(sceneId) {
   // from that neighbor), save, rebuild the doc, then scroll to the new card
   // and open its editor ready to type. Any open editor commits first so no
   // in-flight text is lost to the rebuild.
-  const spawnCardAt = (type, refIdx, where, title) => {
+  const spawnCardAt = (type, refIdx, where, title, opts) => {
     const ref = state.cards[refIdx];
     if (!ref) return;
     msWrap.querySelectorAll('.ms-card-rich-editor').forEach((rw) => { if (rw._commit) rw._commit(); });
     const card = makeNewCard(type, ref.act, title);
+    if (opts && opts.sketch) pendingSketch.add(card.id);
     state.cards.splice(refIdx + (where === 'after' ? 1 : 0), 0, card);
     doSave();
     render();      // rebuild the (hidden) board too — navigateTo('board') only
